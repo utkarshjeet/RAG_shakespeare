@@ -26,25 +26,16 @@ t8.shakespeare.txt
 - Ollama generation pipeline tested with qwen3.5:4b and qwen3.5:0.8b.
 - A grounded Hamlet answer was verified with a relevant chunk citation.
 - Ollama 4B GPU runs previously crashed with a CUDA/shared-object/llama-server error and should be considered unstable until rerun successfully.
-- Streamlit has not started.
+- Streamlit verified in the project virtual environment (Streamlit 1.68.0).
+- Minimal RAG [app.py](app.py) created and served successfully on http://localhost:8501.
+- The app is configured for the installed Ollama model qwen3.5:4b.
 
 ## Current milestone
-Verify Streamlit works in the project virtual environment.
-
-Run in the project terminal:
-
-```powershell
-cd "D:\code\AI PROJECTS\shakspear"
-.\.venv\Scripts\Activate.ps1
-python -m pip install streamlit
-python -m streamlit hello
-```
-
-Stop the demo with `Ctrl+C` after it opens.
+Use the running Streamlit app to ask RAG questions and verify that answers and retrieved chunks appear.
 
 ## Next milestone
-Create the smallest Streamlit app around the verified plain-Python RAG pipeline.
-Do not begin retrieval tuning and UI work simultaneously.
+Improve retrieval quality and reduce irrelevant top results.
+Do not begin retrieval tuning while UI verification is incomplete.
 
 ## Known caveats
 - The source includes Project Gutenberg front matter and may retrieve boilerplate.

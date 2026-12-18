@@ -50,8 +50,10 @@ After the user confirms a milestone:
 - Retrieval-only tests have returned relevant Hamlet text.
 - A grounded Ollama answer citing Chunk 1673 was verified.
 - qwen3.5:4b and qwen3.5:0.8b have been used; 4B previously encountered a CUDA/shared-object/llama-server crash and must be treated as unstable until rerun successfully.
-- rag_answer.py currently uses Ollama's local API and should not be treated as complete until the chosen model runs reliably.
-- Streamlit has not been verified or built yet.
+- qwen3.5:4b was rerun successfully and rag_answer.py produced an answer grounded by Chunk 1673.
+- rag_answer.py uses Ollama's local API; retain the 4B CUDA instability caveat.
+- Streamlit 1.68.0 was verified in `.venv`.
+- app.py provides a minimal Streamlit RAG chat and is running on http://localhost:8501.
 
 ## Ollama guidance
 
