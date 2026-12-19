@@ -48,7 +48,7 @@ prompt = f"""Answer using only the supplied context.
 Question: {query}
 
 Instructions:
-- Give exactly 3 short sentences.
+- Answer concisely, using enough sentences to answer the question clearly.
 - Explain Hamlet's alternatives: suffering life's troubles or acting to end them.
 - Mention death/sleep and uncertainty about dreams after death only if supported.
 - Cite relevant chunk IDs, for example "(Chunk 1673)".
