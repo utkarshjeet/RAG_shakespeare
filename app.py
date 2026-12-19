@@ -2,6 +2,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from array import array
 from pathlib import Path
 
 import chromadb
@@ -37,7 +38,100 @@ def load_collection():
     )
 
 
-def ask_ollama(prompt, model_name):
+@st.cache_data
+def load_chunk_records():
+    chunks_file = PROJECT_DIR / "chunks_tokens.json"
+    return json.loads(chunks_file.read_text(encoding="utf-8"))
+
+
+@st.cache_data
+def load_source_lookup():
+    source = (PROJECT_DIR / "t8.shakespeare.txt").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    compact_source = "".join(source.lower().split())
+    compact_char_positions = array(
+        "I",
+        (
+            index
+            for index, character in enumerate(source)
+            if not character.isspace()
+        ),
+    )
+
+    heading_pattern = re.compile(
+        r"(?m)^[ \t]*("
+        r"THE (?:TRAGEDY|COMEDY|HISTORY|LIFE) OF [^\r\n]+"
+        r"|ALLS WELL THAT ENDS WELL"
+        r"|THE FIRST PART OF KING HENRY THE [IVX]+"
+        r"|THE SECOND PART OF KING HENRY THE [IVX]+"
+        r"|THE THIRD PART OF KING HENRY THE [IVX]+"
+        r"|KING HENRY [IVX]+"
+        r"|THE PHOENIX AND THE TURTLE"
+        r"|THE TEMPEST"
+        r"|A MIDSUMMER NIGHT'S DREAM"
+        r"|TWELFTH NIGHT"
+        r"|MUCH ADO ABOUT NOTHING"
+        r"|AS YOU LIKE IT"
+        r"|MEASURE FOR MEASURE"
+        r"|THE MERCHANT OF VENICE"
+        r"|THE COMEDY OF ERRORS"
+        r"|LOVE'S LABOUR'S LOST"
+        r"|THE TWO GENTLEMEN OF VERONA"
+        r"|THE MERRY WIVES OF WINDSOR"
+        r"|THE TAMING OF THE SHREW"
+        r"|THE WINTER'S TALE"
+        r"|THE TEMPEST"
+        r"|KING LEAR"
+        r"|MACBETH"
+        r"|OTHELLO"
+        r"|CYMBELINE"
+        r"|PERICLES,?[^\r\n]*"
+        r"|TITUS ANDRONICUS"
+        r"|TIMON OF ATHENS"
+        r"|CORIOLANUS"
+        r"|JULIUS CAESAR"
+        r"|ANTONY AND CLEOPATRA"
+        r"|ROMEO AND JULIET"
+        r"|HAMLET"
+        r")[\r\n]*$"
+    )
+    headings = [
+        (match.start(), re.sub(r"\s+", " ", match.group(1).strip()))
+        for match in heading_pattern.finditer(source)
+    ]
+    return compact_source, compact_char_positions, headings
+
+
+def get_play_title(document):
+    compact_source, compact_char_positions, headings = load_source_lookup()
+    compact_document = "".join(document.lower().split())
+    if len(compact_document) < 20:
+        return "Unknown"
+
+    positions = []
+    window_starts = (0, len(compact_document) // 3, len(compact_document) // 2)
+    for start in window_starts:
+        prefix = compact_document[start:start + 180]
+        position = compact_source.find(prefix)
+        if position >= 0:
+            positions.append(position)
+
+    if not positions:
+        return "Unknown"
+
+    compact_position = max(positions)
+    source_position = compact_char_positions[min(compact_position, len(compact_char_positions) - 1)]
+    preceding = [heading for heading in headings if heading[0] <= source_position]
+    if not preceding:
+        return "Unknown"
+    title = preceding[-1][1]
+    if title == "ALLS WELL THAT ENDS WELL":
+        return "ALL'S WELL THAT ENDS WELL"
+    return title
+
+
+def ask_ollama(prompt, model_name, num_ctx=32768):
     request = urllib.request.Request(
         OLLAMA_URL,
         data=json.dumps(
@@ -46,6 +140,9 @@ def ask_ollama(prompt, model_name):
                 "prompt": prompt,
                 "stream": False,
                 "think": False,
+                "options": {
+                    "num_ctx": num_ctx,
+                },
             }
         ).encode("utf-8"),
         headers={"Content-Type": "application/json"},
@@ -102,6 +199,7 @@ def retrieve_chunks(question, embedding_model, collection, final_count=5):
     )
 
     candidates = []
+    candidate_keys = set()
     seen_prefixes = set()
     for chunk_id, distance, document in zip(
         results["ids"][0],
@@ -116,6 +214,37 @@ def retrieve_chunks(question, embedding_model, collection, final_count=5):
             continue
         seen_prefixes.add(prefix)
         candidates.append((str(chunk_id), float(distance), document))
+        candidate_keys.add(str(chunk_id))
+
+    query_terms = set(tokenize(question))
+    lexical_candidates = []
+    for chunk in load_chunk_records():
+        chunk_id = str(chunk["id"])
+        document = chunk["text"]
+        if chunk_id in candidate_keys or not document:
+            continue
+        document_terms = set(tokenize(document))
+        if not query_terms:
+            continue
+        overlap = len(query_terms & document_terms) / len(query_terms)
+        rare_term_matches = sum(
+            1
+            for term in query_terms
+            if len(term) >= 7 and term in document_terms
+        )
+        if overlap >= 0.20 or rare_term_matches:
+            lexical_candidates.append(
+                (
+                    chunk_id,
+                    overlap + (0.25 * rare_term_matches),
+                    document,
+                )
+            )
+
+    lexical_candidates.sort(key=lambda item: item[1], reverse=True)
+    for chunk_id, lexical_score, document in lexical_candidates[:50]:
+        candidates.append((chunk_id, 1.0 - lexical_score, document))
+        candidate_keys.add(chunk_id)
 
     if not candidates:
         return []
@@ -159,34 +288,42 @@ def retrieve_chunks(question, embedding_model, collection, final_count=5):
             "id": candidates[index][0],
             "distance": candidates[index][1],
             "document": candidates[index][2],
+            "play": get_play_title(candidates[index][2]),
             "score": float(combined_scores[index]),
         }
         for index in selected
     ]
 
 
-def build_prompt(question, retrieved_chunks, recent_messages):
-    context = "\n\n".join(
-        f"[Chunk {chunk['id']}]\n{chunk['document']}"
-        for chunk in retrieved_chunks
-    )
-
-    conversation = "\n".join(
+def format_recent_conversation(recent_messages):
+    return "\n".join(
         f"{message['role'].title()}: {message['content']}"
         for message in recent_messages[-4:]
     )
 
-    return f"""You are a careful Shakespeare reading assistant.
 
-Answer the question using only the supplied context. You may use the recent conversation only to understand pronouns or references; it is not evidence.
+def build_grounded_prompt(question, retrieved_chunks, recent_messages):
+    context = "\n\n".join(
+        f"[Chunk {chunk['id']}; Play: {chunk.get('play', 'Unknown')}]\n{chunk['document']}"
+        for chunk in retrieved_chunks
+    )
+    conversation = format_recent_conversation(recent_messages)
+
+    return f"""Answer using only the supplied retrieved context.
+
+Return either:
+1. A complete or partial answer supported by the context, or
+2. Only "Insufficient context." if no answer can be supported.
 
 Rules:
-- Begin with a direct answer.
-- Explain the evidence in 1-3 concise sentences.
-- Cite the supporting chunk ID(s) inline, for example "(Chunk 1673)".
-- Do not invent quotations, acts, scenes, speakers, or facts not supported by the context.
-- If the supplied context is insufficient, say exactly: "Insufficient context."
-- Do not mention other plays or authors unless explicitly asked and supported.
+- For partial answers, identify which requested subparts are supported and which are not; do not append "Insufficient context." to an otherwise answered response.
+- Cite relevant chunk IDs, for example "(Chunk 1673)".
+- Repeat full names for ambiguous people/objects instead of using "who" or "it" when antecedents may be confused.
+- Never put words in quotation marks unless those exact characters appear consecutively in a retrieved chunk.
+- If quoting, copy the retrieved text exactly; do not use words from the question or paraphrase inside quotation marks.
+- For aggregate/cross-play questions, enumerate only supported plays and state when corpus coverage may be incomplete.
+- Do not invent acts, scenes, speakers, facts, or quotations.
+- Recent conversation may clarify pronouns, but it is not evidence.
 
 Question:
 {question}
@@ -199,13 +336,79 @@ Context:
 """
 
 
+def build_document_informed_prompt(question, retrieved_chunks, recent_messages):
+    context = "\n\n".join(
+        f"[Chunk {chunk['id']}; Play: {chunk.get('play', 'Unknown')}]\n{chunk['document']}"
+        for chunk in retrieved_chunks
+    )
+    conversation = format_recent_conversation(recent_messages)
+
+    return f"""Answer the question using general knowledge and the supplied document context.
+
+Rules:
+- Distinguish claims supported by retrieved chunks from general knowledge.
+- Repeat full names for ambiguous people/objects instead of using "who" or "it" when antecedents may be confused.
+- Never put words in quotation marks unless those exact characters appear consecutively in a retrieved chunk.
+- If quoting, copy the retrieved text exactly; do not use words from the question or paraphrase inside quotation marks.
+- Do not cite a chunk unless its text supports the claim.
+- For creative requests, create original text and do not present it as authentic Shakespeare.
+- State uncertainty or incomplete coverage rather than inventing details.
+- Do not append "Insufficient context." after an otherwise complete answer.
+
+Question:
+{question}
+
+Recent conversation:
+{conversation or "None"}
+
+Retrieved document context:
+{context or "No relevant chunks retrieved."}
+"""
+
+
+def build_creative_prompt(question, recent_messages):
+    conversation = format_recent_conversation(recent_messages)
+    return f"""You are a Shakespeare-inspired creative writing assistant.
+
+Use your general language and literary knowledge to answer the request.
+The supplied Shakespeare corpus is not being used in this mode.
+
+Rules:
+- Create original text unless the user asks for analysis.
+- Do not copy or closely paraphrase a long passage from an existing work.
+- Do not present new writing as authentic Shakespeare.
+- Keep invented names, plot events, quotations, settings, and speakers clearly identified as original.
+- If the request asks for analysis of a specific play or passage, use established general knowledge and state uncertainty when facts cannot be verified.
+- Answer the request directly and concisely.
+
+Question:
+{question}
+
+Recent conversation:
+{conversation or "None"}
+"""
+
+
 st.set_page_config(page_title="Shakespeare RAG", page_icon="📖", layout="wide")
 st.title("📖 Shakespeare RAG")
-st.caption("Grounded answers from the project text, with retrieved sources.")
+st.caption("Ask grounded questions, document-informed questions, or use general creative capabilities.")
 
 with st.sidebar:
     st.header("Settings")
     model_name = st.text_input("Ollama model", value=DEFAULT_MODEL_NAME)
+    answer_mode = st.radio(
+        "Answer mode",
+        (
+            "Grounded answer",
+            "Document-informed",
+            "Creative only",
+        ),
+        help=(
+            "Grounded answer uses only retrieved corpus text. "
+            "Document-informed allows general model knowledge with retrieved context. "
+            "Creative only does not retrieve or require corpus text."
+        ),
+    )
     st.caption("The Ollama service must be running locally.")
     if st.button("Clear chat"):
         st.session_state.messages = []
@@ -222,11 +425,27 @@ for message in st.session_state.messages:
                 for chunk in message["chunks"]:
                     st.markdown(
                         f"**Chunk {chunk['id']}** · "
-                        f"retrieval score {chunk['score']:.3f}"
+                        f"retrieval score {chunk['score']:.3f} · "
+                        f"{chunk.get('play', 'Unknown')}"
                     )
                     st.write(chunk["document"])
 
 question = st.chat_input("Ask about Shakespeare...")
+
+def needs_broad_retrieval(question):
+    lowered = question.lower()
+    broad_terms = (
+        "every play",
+        "all plays",
+        "how many plays",
+        "which plays",
+        "list every",
+        "trace ",
+        "from the moment",
+        "where does",
+        "zero prose",
+    )
+    return any(term in lowered for term in broad_terms)
 
 if question:
     st.session_state.messages.append({"role": "user", "content": question})
@@ -234,26 +453,44 @@ if question:
         st.markdown(question)
 
     try:
-        embedding_model = load_embedding_model()
-        collection = load_collection()
-        retrieved_chunks = retrieve_chunks(
-            question,
-            embedding_model,
-            collection,
-            final_count=5,
-        )
+        retrieved_chunks = []
+        if answer_mode != "Creative only":
+            embedding_model = load_embedding_model()
+            collection = load_collection()
+            broad_retrieval = needs_broad_retrieval(question)
+            retrieved_chunks = retrieve_chunks(
+                question,
+                embedding_model,
+                collection,
+                final_count=15 if broad_retrieval else 5,
+            )
 
         with st.chat_message("assistant"):
-            with st.spinner("Retrieving sources and generating answer..."):
-                if not retrieved_chunks:
+            spinner_text = (
+                "Generating answer..."
+                if answer_mode == "Creative only"
+                else "Retrieving sources and generating answer..."
+            )
+            with st.spinner(spinner_text):
+                recent_messages = [
+                    message
+                    for message in st.session_state.messages[:-1]
+                    if message["role"] in {"user", "assistant"}
+                ]
+                if answer_mode == "Grounded answer" and not retrieved_chunks:
                     answer = "Insufficient context."
+                elif answer_mode == "Creative only":
+                    prompt = build_creative_prompt(question, recent_messages)
+                    answer = ask_ollama(prompt, model_name.strip() or DEFAULT_MODEL_NAME)
+                elif answer_mode == "Document-informed":
+                    prompt = build_document_informed_prompt(
+                        question, retrieved_chunks, recent_messages
+                    )
+                    answer = ask_ollama(prompt, model_name.strip() or DEFAULT_MODEL_NAME)
                 else:
-                    recent_messages = [
-                        message
-                        for message in st.session_state.messages[:-1]
-                        if message["role"] in {"user", "assistant"}
-                    ]
-                    prompt = build_prompt(question, retrieved_chunks, recent_messages)
+                    prompt = build_grounded_prompt(
+                        question, retrieved_chunks, recent_messages
+                    )
                     answer = ask_ollama(prompt, model_name.strip() or DEFAULT_MODEL_NAME)
 
                 st.markdown(answer)
@@ -262,7 +499,8 @@ if question:
                         for chunk in retrieved_chunks:
                             st.markdown(
                                 f"**Chunk {chunk['id']}** · "
-                                f"retrieval score {chunk['score']:.3f}"
+                                f"retrieval score {chunk['score']:.3f} · "
+                                f"{chunk.get('play', 'Unknown')}"
                             )
                             st.write(chunk["document"])
 
@@ -275,7 +513,12 @@ if question:
         )
 
     except urllib.error.HTTPError as error:
-        st.error(f"Ollama returned HTTP {error.code}: {error.reason}")
+        try:
+            error_body = error.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            error_body = ""
+        detail = f" — {error_body}" if error_body else ""
+        st.error(f"Ollama returned HTTP {error.code}: {error.reason}{detail}")
     except urllib.error.URLError:
         st.error(
             "Cannot reach Ollama at 127.0.0.1:11434. "

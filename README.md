@@ -22,6 +22,47 @@ uses diversity selection to reduce redundant results. The answer prompt asks
 the model to begin with a direct answer, cite chunk IDs, and state
 `Insufficient context.` when the supplied sources do not support an answer.
 
+For aggregate or cross-play questions, the app performs additional exact-term
+matching across the chunk file and uses a larger retrieved context. Retrieved
+chunks are also labeled with a best-effort play title inferred from the source.
+A grounded answer may still be incomplete if the corpus chunking, source edition,
+or retrieval does not provide enough evidence.
+
+Grounded prompts are intentionally short and 4B-model-friendly. They require
+full names for ambiguous pronouns, exact-character quotations from retrieved
+chunks only, and mutually exclusive use of `Insufficient context.`: the phrase
+is used alone only when no supported answer is possible.
+
+### Recent RAG improvements
+
+The grounded retrieval and answer prompts now include the following refinements:
+
+- broader exact-term fallback across the indexed chunks for aggregate and
+  cross-play questions;
+- play-header recognition for less consistently formatted titles, including
+  *All's Well That Ends Well*;
+- best-effort play labels on retrieved chunks;
+- larger context retrieval for broad questions;
+- a 32K Ollama context setting;
+- explicit full-name guidance for ambiguous pronouns;
+- strict verbatim quotation rules so prompt wording is not copied into quotation
+  marks;
+- separate handling for complete, partial, and unsupported answers.
+
+Round-trip tests have improved substantially for:
+
+- exact Macbeth quotations;
+- Romeo and Juliet character/action questions;
+- All's Well That Ends Well retrieval and play attribution;
+- partial answers to King Lear questions;
+- clean abstention when Shylock and Falstaff are incorrectly combined.
+
+Known limitations remain: a compact model can occasionally expose reasoning
+scaffolding, misresolve an ambiguous pronoun, or overstate a partial inference.
+Always verify chunk citations and exact quotations for research-critical work.
+Aggregate “every play” questions may also need structured corpus indexing rather
+than chunk-only RAG for complete results.
+
 ## Project structure
 
 - `main.py` - initial document loading experiment.
@@ -66,6 +107,10 @@ ollama run qwen3.5:4b "Reply with OK"
 
 The 4B model has previously experienced CUDA/shared-object/llama-server instability on this system. If it fails, verify Ollama/GPU stability and select an installed working model in the Streamlit sidebar or change the model name in `rag_answer.py`.
 
+The app requests a 32K Ollama context window for generation so broader grounded
+retrieval prompts are less likely to exceed Ollama's default runtime context.
+Restart Streamlit after changing `app.py` or Ollama model settings.
+
 Ollama must remain running for [app.py](app.py) and [rag_answer.py](rag_answer.py).
 
 ## Run the UI
@@ -82,6 +127,25 @@ Open the local URL shown by Streamlit, normally `http://localhost:8501`.
 
 The sidebar lets you choose the Ollama model name. Retrieved chunks are shown
 both in expandable source panels and in saved chat history.
+
+## Answer modes
+
+The Streamlit sidebar provides three modes:
+
+- **Grounded answer** - retrieves corpus chunks and restricts the answer to that
+  context. This mode is intended for document-supported facts and citations.
+- **Document-informed** - retrieves corpus chunks but allows the model to use
+  its general knowledge for a more complete answer. The prompt asks the model
+  to distinguish general knowledge from claims supported by retrieved chunks
+  and to avoid unsupported quotations or chunk citations.
+- **Creative only** - does not retrieve or require the Shakespeare corpus. Use
+  this mode for original writing or general creative requests. The prompt asks
+  the model not to present new writing as authentic Shakespeare.
+
+For factual or literary questions, verify claims that come from general model
+knowledge separately from claims attributed to retrieved corpus passages.
+RAG improves access to supplied documents; it does not guarantee factual
+accuracy or prevent a model from making mistakes.
 
 ## Prompts for checking answer quality
 
